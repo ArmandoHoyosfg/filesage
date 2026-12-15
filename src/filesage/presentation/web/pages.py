@@ -2820,6 +2820,57 @@ def page_metadata() -> None:
         )
 
         # ---- Seleccion ----
+        async def _add_paths(chosen: list[str], *, source: str = "") -> None:
+            paths: list[str] = []
+            for c in chosen:
+                s = str(c).strip().strip('"')
+                if not s:
+                    continue
+                if s.startswith("file:"):
+                    from urllib.parse import unquote, urlparse
+
+                    s = unquote(urlparse(s).path)
+                    if len(s) >= 3 and s[0] == "/" and s[2] == ":":
+                        s = s[1:]
+                p = Path(s).expanduser()
+                if p.is_file():
+                    try:
+                        paths.append(str(p.resolve()))
+                    except Exception:
+                        paths.append(str(p))
+            if not paths:
+                ui.notify(
+                    "No se obtuvieron rutas validas. Usa «Elegir archivos…».",
+                    type="warning",
+                )
+                return
+            merged = list(dict.fromkeys(state["paths"] + paths))
+            state["paths"] = merged
+            session_store.update_page_state("/tools/metadata", paths=merged)
+            await _reload_all()
+            ui.notify(
+                f"{len(paths)} archivo(s)" + (f" ({source})" if source else ""),
+                type="positive",
+            )
+
+        # Zona de soltado (sin js_handler personalizado: evita pagina en blanco en NiceGUI)
+        with ui.card().classes(
+            "fs-card w-full max-w-2xl p-4 border-2 border-dashed "
+            "border-[#3d4a80] bg-[#12121a]"
+        ) as drop_zone:
+            with ui.column().classes("w-full items-center gap-1"):
+                ui.icon("file_download", size="md").classes("text-[#8b9cff]")
+                ui.label("Selecciona archivos para editar metadatos").classes(
+                    "text-sm font-medium"
+                )
+                ui.label(
+                    "Usa «Elegir archivos…» o la seleccion de Buscar "
+                    "(el arrastre de rutas locales no es fiable en esta ventana)."
+                ).classes("text-xs text-[#6b6b80] text-center")
+
+        # Nota: el drop HTML nativo en pywebview/NiceGUI no entrega rutas locales
+        # de forma fiable y algunos handlers rompen el render. Usar «Elegir archivos…».
+
         with ui.row().classes("gap-2 flex-wrap items-center"):
             async def _browse_files() -> None:
                 try:
@@ -2833,12 +2884,7 @@ def page_metadata() -> None:
                         type="warning",
                     )
                     return
-                merged = list(
-                    dict.fromkeys(state["paths"] + [str(Path(c)) for c in chosen])
-                )
-                state["paths"] = merged
-                session_store.update_page_state("/tools/metadata", paths=merged)
-                await _reload_all()
+                await _add_paths([str(c) for c in chosen], source="dialogo")
 
             ui.button(
                 "Elegir archivos…",
@@ -2846,7 +2892,7 @@ def page_metadata() -> None:
                 on_click=_browse_files,
             ).props("unelevated color=primary")
 
-            def _from_selection() -> None:
+            async def _from_selection() -> None:
                 paths = []
                 try:
                     bag = session_store.get_selection()
@@ -2859,11 +2905,7 @@ def page_metadata() -> None:
                 if not paths:
                     ui.notify("No hay seleccion desde Buscar", type="warning")
                     return
-                state["paths"] = list(dict.fromkeys(state["paths"] + paths))
-                session_store.update_page_state(
-                    "/tools/metadata", paths=state["paths"]
-                )
-                ui.timer(0.05, lambda: _reload_all_sync(), once=True)
+                await _add_paths(paths, source="Buscar")
 
             ui.button(
                 "Usar seleccion de Buscar",
@@ -3283,83 +3325,169 @@ def page_metadata() -> None:
 
 @ui.page("/tools/disk")
 def page_disk_diag() -> None:
-    """Diagnostico rapido de discos y unidades extraibles."""
-    from filesage.services.disk_diagnostics import diagnose_path
+    """Diagnostico de discos/USB + expulsion segura."""
+    from filesage.services.disk_diagnostics import (
+        diagnose_path,
+        diagnose_path_safe,
+        safe_eject_drive,
+    )
 
     saved = session_store.get_page_state("/tools/disk")
     with page_frame("Diagnostico de disco", active_path="/tools"):
         section_title(
             "Diagnostico de disco / USB",
-            "Prueba de lectura + señales de Windows (salud del volumen, PhysicalDisk, "
-            "SMART si existe y eventos disk/NTFS). Si tambien fallas copiando a mano, "
-            "el problema es del sistema o del hardware, no solo de FileSage.",
+            "Si el Explorador se cuelga solo con esta unidad, casi seguro es hardware, "
+            "cable/puerto o sistema de archivos corrupto. Usa primero el diagnostico "
+            "seguro (no recorre archivos) y expulsa antes de desconectar.",
         )
         folder = folder_field(
-            label="Unidad o carpeta a comprobar",
+            label="Unidad o carpeta a comprobar (ej. F:\\)",
             value=saved.get("path"),
         )
-        btn = ui.button("Diagnosticar", icon="health_and_safety").props(
-            "color=primary unelevated"
-        )
+        mode = ui.toggle(
+            {
+                "safe": "Seguro (recomendado si inestable)",
+                "full": "Completo (lista y lee muestra)",
+            },
+            value=saved.get("mode") or "safe",
+        ).props("no-caps")
+
+        with ui.row().classes("gap-2 flex-wrap"):
+            btn_safe = ui.button(
+                "Diagnosticar",
+                icon="health_and_safety",
+            ).props("color=primary unelevated")
+            btn_eject = ui.button(
+                "Expulsar USB",
+                icon="eject",
+            ).props("outline color=primary")
+            btn_force = ui.button(
+                "Desmontar a la fuerza",
+                icon="usb_off",
+            ).props("outline color=negative")
+
         job = JobControls(page_route="/tools/disk")
-        bind_busy_button(btn)
+        bind_busy_button(btn_safe)
         host = ui.column().classes("w-full gap-2")
 
-        async def run() -> None:
-            path = (folder.path_value() or "").strip()
-            if not path:
-                ui.notify("Indica una unidad (ej. F:\\) o carpeta", type="warning")
-                return
-
-            def work(reporter):
-                reporter.report("Comprobando acceso y lectura…", 0.2)
-                report = diagnose_path(path)
-                reporter.report(report.summary, 1.0)
-                return report
-
-            report = await job.run(work, start_msg="Diagnostico…")
-            if report is None:
-                return
-            session_store.update_page_state("/tools/disk", path=path)
+        def _render_report(report) -> None:
             host.clear()
             with host:
                 ui.label(report.summary).classes("text-lg font-medium")
                 if report.free_gb is not None:
                     ui.label(
-                        f"Espacio: {report.free_gb:.1f} GB libres / {report.total_gb:.1f} GB"
+                        f"Espacio: {report.free_gb:.1f} GB libres / "
+                        f"{report.total_gb:.1f} GB"
                     ).classes("text-sm text-[#9898b0]")
-                if report.read_mbs is not None:
-                    ui.label(
-                        f"Lectura muestra: ~{report.read_mbs:.1f} MB/s · "
-                        f"{report.sample_files} archivos · {report.sample_errors} errores"
-                    ).classes("text-sm text-[#9898b0]")
+                colors = {
+                    "ok": "positive",
+                    "warn": "warning",
+                    "error": "negative",
+                    "info": "primary",
+                }
                 for f in report.findings:
-                    color = {
-                        "ok": "positive",
-                        "warn": "warning",
-                        "error": "negative",
-                        "info": "info",
-                    }.get(f.level, "info")
+                    color = colors.get(f.level, "primary")
                     with ui.card().classes("fs-card w-full p-3"):
                         ui.badge(f.level.upper()).props(f"color={color}")
                         ui.label(f.title).classes("font-medium")
-                        ui.label(f.detail).classes("text-sm text-[#9898b0] break-all")
+                        ui.label(f.detail).classes(
+                            "text-sm text-[#9898b0] break-all whitespace-pre-wrap"
+                        )
+                with ui.card().classes("fs-card w-full p-3 mt-1"):
+                    ui.label("Si esta unidad tira el Explorador").classes(
+                        "font-medium"
+                    )
+                    ui.label(
+                        "1) No intentes formatear desde el Explorador si se congela.\n"
+                        "2) Prueba otro puerto USB (trasero) y otro cable.\n"
+                        "3) Diagnostico seguro → Expulsar → desconectar.\n"
+                        "4) En otro PC o con chkdsk X: /f (admin) solo si la unidad responde.\n"
+                        "5) Si sigue fallando: recupera lo critico por carpetas pequeñas "
+                        "y sustituye el USB; un pen/disco que cuelga el SO suele estar "
+                        "en fallo electronico o con FAT/NTFS muy dañado."
+                    ).classes("text-sm text-[#9898b0] whitespace-pre-wrap")
                 with ui.row().classes("gap-2 mt-2"):
                     ui.button(
                         "Ir a Copiar / Mover",
                         on_click=lambda: ui.navigate.to("/tools/transfer"),
                         icon="drive_file_move",
                     ).props("outline")
-            ui.notify(report.summary, type="positive" if "sin errores" in report.summary.lower() else "warning")
+
+        async def run_diag() -> None:
+            path = (folder.path_value() or "").strip()
+            if not path:
+                ui.notify("Indica una unidad (ej. F:\\)", type="warning")
+                return
+            use_safe = (mode.value or "safe") == "safe"
+
+            def work(reporter):
+                reporter.report(
+                    "Modo seguro…" if use_safe else "Diagnostico completo…",
+                    0.2,
+                )
+                report = (
+                    diagnose_path_safe(path)
+                    if use_safe
+                    else diagnose_path(path, sample_limit=25, max_seconds=10.0)
+                )
+                reporter.report(report.summary, 1.0)
+                return report
+
+            report = await job.run(
+                work,
+                start_msg="Diagnostico seguro…" if use_safe else "Diagnostico…",
+            )
+            if report is None:
+                return
+            session_store.update_page_state(
+                "/tools/disk", path=path, mode=mode.value or "safe"
+            )
+            _render_report(report)
+            low = report.summary.lower()
+            ui.notify(
+                report.summary,
+                type="positive" if "sin errores" in low else "warning",
+            )
+
+        async def run_eject(force: bool = False) -> None:
+            path = (folder.path_value() or "").strip()
+            if not path:
+                ui.notify("Indica la letra de la unidad (ej. F:\\)", type="warning")
+                return
+
+            def work(reporter):
+                reporter.report(
+                    "Expulsando…" if not force else "Desmontando a la fuerza…",
+                    None,
+                )
+                ok, msg = safe_eject_drive(path, force=force)
+                reporter.report(msg, 1.0)
+                return ok, msg
+
+            result = await job.run(
+                work,
+                start_msg="Expulsar USB…" if not force else "Desmontar…",
+            )
+            if result is None:
+                return
+            ok, msg = result
+            host.clear()
+            with host:
+                with ui.card().classes("fs-card w-full p-3"):
+                    ui.label("Expulsión / desmontaje").classes("font-medium")
+                    ui.label(msg).classes("text-sm whitespace-pre-wrap")
+            ui.notify(msg, type="positive" if ok else "warning")
+
+        btn_safe.on_click(run_diag)
+        btn_eject.on_click(lambda: run_eject(False))
+        btn_force.on_click(lambda: run_eject(True))
 
         with host:
             empty_state(
-                "Comprueba un USB o disco antes de copias grandes",
-                "Si hay errores de lectura, copia por carpetas pequeñas y revisa el disco.",
+                "USB inestable o disco dudoso",
+                "Empieza por diagnostico seguro. Expulsa antes de desconectar.",
                 icon="hard_drive",
             )
-        btn.on_click(run)
-
 
 
 @ui.page("/tools/transfer")

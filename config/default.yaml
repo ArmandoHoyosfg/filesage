@@ -3,7 +3,7 @@
 
 app:
   name: "FileSage"
-  version: "0.9.22"
+  version: "0.9.27"
   dry_run_default: true
 
 scan:

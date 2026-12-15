@@ -298,21 +298,17 @@ def _read_audio(path: Path) -> MetaSnapshot:
 
 
 def _write_audio(path: Path, updates: dict[str, str]) -> None:
+    """Escribe tags de audio.
+
+    Preferencia: mutagen in-place (evita PermissionError al reemplazar el original
+    si el archivo esta indexado/abierto en Windows). Fallback: temp + replace.
+    """
     try:
         from mutagen import File as MutagenFile
     except ImportError as exc:
         raise ActionError("Para audio instala mutagen: pip install mutagen") from exc
 
-    tmp = _temp_on_same_volume(path, suffix=path.suffix or ".mp3")
-    try:
-        shutil.copy2(path, tmp)
-
-        audio = MutagenFile(str(tmp), easy=True)
-        if audio is None:
-            audio = MutagenFile(str(tmp))
-        if audio is None:
-            raise ActionError(f"mutagen no puede abrir {path.name}")
-
+    def _apply_tags(audio) -> None:
         if audio.tags is None:
             try:
                 audio.add_tags()
@@ -349,11 +345,47 @@ def _write_audio(path: Path, updates: dict[str, str]) -> None:
                     continue
         if "comment" in updates:
             _set_easy("comment", updates["comment"])
-
         audio.save()
-        check = MutagenFile(str(tmp))
-        if check is None:
-            raise ActionError("Verificacion mutagen fallo tras guardar")
+
+    # 1) In-place (backup ya lo hizo apply_metadata si corresponde)
+    try:
+        audio = MutagenFile(str(path), easy=True)
+        if audio is None:
+            audio = MutagenFile(str(path))
+        if audio is None:
+            raise ActionError(f"mutagen no puede abrir {path.name}")
+        _apply_tags(audio)
+        # Liberar handles en Windows antes de cualquier otra op
+        try:
+            del audio
+        except Exception:
+            pass
+        return
+    except ActionError:
+        raise
+    except Exception as in_place_exc:
+        logger.warning(
+            "In-place audio fallo (%s); probando temp+replace: %s",
+            path.name,
+            in_place_exc,
+        )
+
+    # 2) Fallback temp en mismo volumen
+    tmp = _temp_on_same_volume(path, suffix=path.suffix or ".mp3")
+    try:
+        shutil.copy2(path, tmp)
+        audio = MutagenFile(str(tmp), easy=True)
+        if audio is None:
+            audio = MutagenFile(str(tmp))
+        if audio is None:
+            raise ActionError(f"mutagen no puede abrir {path.name}")
+        _apply_tags(audio)
+        try:
+            del audio
+        except Exception:
+            pass
+        import gc
+        gc.collect()
         _atomic_replace(tmp, path)
     except Exception:
         if tmp.exists():
@@ -472,24 +504,68 @@ def _temp_on_same_volume(dest: Path, *, suffix: str) -> Path:
 
 
 def _atomic_replace(src_tmp: Path, dest: Path) -> None:
-    """Reemplazo atomico; fallback si temp y destino estan en distintas unidades."""
+    """Reemplazo atomico; maneja cross-device (17) y archivo bloqueado (5)."""
+    import time
+
     dest = Path(dest)
     src_tmp = Path(src_tmp)
     dest.parent.mkdir(parents=True, exist_ok=True)
+
+    def _try_replace(src: Path, dst: Path) -> None:
+        last: Exception | None = None
+        for attempt in range(4):
+            try:
+                src.replace(dst)
+                return
+            except PermissionError as exc:
+                last = exc
+                time.sleep(0.15 * (attempt + 1))
+            except OSError as exc:
+                winerr = getattr(exc, "winerror", None)
+                if winerr == 5:
+                    last = exc
+                    time.sleep(0.15 * (attempt + 1))
+                    continue
+                raise
+        # Renombrar destino y reintentar (archivo bloqueado / antivirus)
+        parked = dst.with_name(dst.name + ".filesage_old")
+        try:
+            if parked.exists():
+                parked.unlink()
+            if dst.exists():
+                dst.rename(parked)
+            src.replace(dst)
+            try:
+                if parked.exists():
+                    parked.unlink()
+            except OSError:
+                pass
+            return
+        except Exception as exc:
+            # Restaurar original si quedo aparcado
+            try:
+                if parked.exists() and not dst.exists():
+                    parked.rename(dst)
+            except OSError:
+                pass
+            raise last or exc
+
     try:
-        src_tmp.replace(dest)
+        _try_replace(src_tmp, dest)
         return
     except OSError as exc:
         winerr = getattr(exc, "winerror", None)
-        if winerr != 17 and getattr(exc, "errno", None) not in (17, 18):
-            raise
-    # Cross-device: copiar a nombre intermedio en el destino y reemplazar
+        if winerr not in (17, 5) and getattr(exc, "errno", None) not in (17, 18):
+            if not isinstance(exc, PermissionError):
+                raise
+
+    # Cross-device o bloqueo: copiar a intermedio en destino
     mid = dest.with_name(dest.name + ".filesage_replacing")
     try:
         if mid.exists():
             mid.unlink()
         shutil.copy2(src_tmp, mid)
-        mid.replace(dest)
+        _try_replace(mid, dest)
     finally:
         for victim in (mid, src_tmp):
             try:

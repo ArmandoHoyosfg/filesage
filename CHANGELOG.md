@@ -1,3 +1,26 @@
+## [0.9.27] - 2026-12-15
+
+### Added
+- Diagnostico **seguro** (sin recorrer archivos) para USB que cuelgan el Explorador
+- **Expulsar USB** y **Desmontar a la fuerza** (Windows)
+
+## [0.9.26] - 2026-12-13
+
+### Fixed
+- Conversion: cierre explicito de imagenes, guardado atomico, gc y notificacion al Explorador (menos bloqueos copiar/pegar/borrar)
+
+## [0.9.24] - 2026-12-09
+
+### Fixed
+- Metadatos: pagina en blanco por manejador JS de drag-and-drop incompatible
+
+## [0.9.23] - 2026-12-09
+
+### Fixed
+- Audio: escritura in-place con mutagen (evita WinError 5 Acceso denegado al replace)
+- _atomic_replace: reintentos y aparcado del destino si el archivo esta bloqueado
+- Metadatos: zona arrastrar y soltar + mejor resolucion de rutas
+
 ## [0.9.22] - 2026-11-22
 
 ### Fixed

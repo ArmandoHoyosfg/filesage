@@ -11,8 +11,11 @@ Reglas anti-duplicado / anti-reconversion:
 
 from __future__ import annotations
 
+import gc
 import logging
 import re
+import shutil
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -151,6 +154,68 @@ def destination_path(source: Path, dest_dir: Path, target_ext: str) -> Path:
     return Path(dest_dir) / f"{source.stem}.{out_suffix}"
 
 
+def _release_image_handles() -> None:
+    """Fuerza cierre de buffers Pillow y recolección (Windows/Explorer)."""
+    gc.collect()
+
+
+def _notify_shell(path: Path) -> None:
+    """Avisa al Explorador de Windows que una carpeta/archivo cambio."""
+    try:
+        import sys
+
+        if sys.platform != "win32":
+            return
+        import ctypes
+
+        SHCNE_UPDATEITEM = 0x00002000
+        SHCNE_ATTRIBUTES = 0x00000800
+        SHCNF_PATHW = 0x0005
+        pth = str(Path(path).resolve())
+        ctypes.windll.shell32.SHChangeNotify(
+            SHCNE_UPDATEITEM | SHCNE_ATTRIBUTES, SHCNF_PATHW, pth, None
+        )
+    except Exception:
+        pass
+
+
+def _save_image_atomic(out, dest: Path, fmt: str, save_kwargs: dict) -> None:
+    """Guarda a temporal en el mismo directorio y reemplaza (menos bloqueos en destino)."""
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    suffix = dest.suffix or ".img"
+    fd, tmp_name = tempfile.mkstemp(
+        suffix=suffix, prefix=".filesage_conv_", dir=str(dest.parent)
+    )
+    import os
+
+    os.close(fd)
+    tmp = Path(tmp_name)
+    try:
+        out.save(str(tmp), fmt, **save_kwargs)
+        # Cerrar cualquier buffer asociado antes de replace
+        try:
+            out.close()
+        except Exception:
+            pass
+        try:
+            tmp.replace(dest)
+        except OSError:
+            shutil.copy2(tmp, dest)
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    except Exception:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+
 def convert_one(
     source: Path,
     dest_dir: Path,
@@ -230,20 +295,32 @@ def convert_one(
         )
 
     try:
+        # load() fuerza lectura completa y libera el handle del archivo origen
         with Image.open(source) as im:
-            out = im
+            im.load()
             fmt = FORMAT_MAP.get(target_ext, "PNG")
+            out = im
+            converted = None
             if fmt == "JPEG" and im.mode in ("RGBA", "P", "LA"):
-                out = im.convert("RGB")
+                converted = im.convert("RGB")
+                out = converted
             elif fmt == "PNG" and im.mode == "P":
-                out = im.convert("RGBA")
+                converted = im.convert("RGBA")
+                out = converted
             save_kwargs: dict = {}
             if fmt == "JPEG":
                 save_kwargs["quality"] = max(1, min(100, quality))
                 save_kwargs["optimize"] = True
             if fmt == "WEBP":
                 save_kwargs["quality"] = max(1, min(100, quality))
-            out.save(dest, fmt, **save_kwargs)
+            _save_image_atomic(out, dest, fmt, save_kwargs)
+            if converted is not None:
+                try:
+                    converted.close()
+                except Exception:
+                    pass
+        _release_image_handles()
+        _notify_shell(dest.parent)
         return ConvertResult(
             source,
             dest,
@@ -253,6 +330,7 @@ def convert_one(
         )
     except Exception as e:
         logger.exception("convert failed %s", source)
+        _release_image_handles()
         return ConvertResult(source, None, False, str(e), detected_format=detected)
 
 
@@ -269,53 +347,67 @@ def convert_path(
     results: list[ConvertResult] = []
     target_ext = _norm_ext(target_ext)
 
-    if path.is_file():
-        dest_dir = output_dir or default_output_dir(path.parent)
-        results.append(
-            convert_one(
-                path, dest_dir, target_ext=target_ext, quality=quality, force=force
-            )
-        )
-        return results
-
-    if not path.is_dir():
-        return [ConvertResult(path, None, False, "Ruta invalida")]
-
-    dest_dir = output_dir or default_output_dir(path)
     try:
-        dest_resolved = dest_dir.resolve()
-    except Exception:
-        dest_resolved = dest_dir
-
-    pattern_iter = path.rglob if recursive else path.glob
-    files: list[Path] = []
-    for g in INPUT_GLOBS:
-        files.extend(pattern_iter(g))
-    files = sorted({f.resolve() for f in files if f.is_file()})
-
-    for f in files:
-        try:
-            fr = f.resolve()
-            if dest_resolved in fr.parents or fr.parent == dest_resolved:
-                continue
-        except Exception:
-            pass
-        if is_inside_converted_dir(f):
-            continue
-        if looks_like_converted_name(f):
+        if path.is_file():
+            dest_dir = output_dir or default_output_dir(path.parent)
             results.append(
-                ConvertResult(
-                    f,
-                    None,
-                    True,
-                    "Omitido: nombre de conversion previa",
-                    skipped=True,
+                convert_one(
+                    path,
+                    dest_dir,
+                    target_ext=target_ext,
+                    quality=quality,
+                    force=force,
                 )
             )
-            continue
-        results.append(
-            convert_one(
-                f, dest_dir, target_ext=target_ext, quality=quality, force=force
-            )
-        )
+        elif path.is_dir():
+            dest_dir = output_dir or default_output_dir(path)
+            try:
+                dest_resolved = dest_dir.resolve()
+            except Exception:
+                dest_resolved = dest_dir
+
+            pattern_iter = path.rglob if recursive else path.glob
+            files: list[Path] = []
+            for g in INPUT_GLOBS:
+                files.extend(pattern_iter(g))
+            files = sorted({f.resolve() for f in files if f.is_file()})
+
+            for f in files:
+                try:
+                    fr = f.resolve()
+                    if dest_resolved in fr.parents or fr.parent == dest_resolved:
+                        continue
+                except Exception:
+                    pass
+                if is_inside_converted_dir(f):
+                    continue
+                if looks_like_converted_name(f):
+                    results.append(
+                        ConvertResult(
+                            f,
+                            None,
+                            True,
+                            "Omitido: nombre de conversion previa",
+                            skipped=True,
+                        )
+                    )
+                    continue
+                results.append(
+                    convert_one(
+                        f,
+                        dest_dir,
+                        target_ext=target_ext,
+                        quality=quality,
+                        force=force,
+                    )
+                )
+        else:
+            results.append(ConvertResult(path, None, False, "Ruta invalida"))
+    finally:
+        _release_image_handles()
+        try:
+            _notify_shell(path if path.is_dir() else path.parent)
+        except Exception:
+            pass
+
     return results

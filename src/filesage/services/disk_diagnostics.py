@@ -314,14 +314,103 @@ def windows_system_disk_signals(path: Path) -> list[DiskFinding]:
     return findings
 
 
+
+
+
+def safe_eject_drive(path: str | Path, *, force: bool = False) -> tuple[bool, str]:
+    """Expulsa unidad extraible en Windows (Shell Eject). force intenta desmontar."""
+    if platform.system() != "Windows":
+        return False, "Expulsion solo implementada en Windows"
+    letter = _drive_letter(Path(path))
+    if not letter:
+        return False, "No se pudo determinar la letra de unidad"
+
+    root = letter + ":\\"
+
+    code, out, err = _run_powershell(
+        "$app = New-Object -ComObject Shell.Application; "
+        "$folder = $app.NameSpace(17); "
+        "$item = $folder.ParseName('" + letter + ":'); "
+        "if ($null -eq $item) { 'NO_DEVICE' } else { "
+        "$item.InvokeVerb('Eject'); 'EJECT_OK' }",
+        timeout=20.0,
+    )
+    if "EJECT_OK" in (out or ""):
+        time.sleep(1.2)
+        still = Path(root).exists()
+        if not still:
+            return True, (
+                "Unidad "
+                + letter
+                + ": expulsada correctamente. Ya puedes desconectarla."
+            )
+        msg = (
+            "Se envio «Expulsar» a "
+            + letter
+            + ": pero sigue visible. Cierra ventanas del Explorador "
+            "sobre esa unidad e intenta de nuevo."
+        )
+        if not force:
+            return False, msg
+
+    if force:
+        code2, out2, err2 = _run_powershell(
+            "$letter = '" + letter + "'; "
+            "$vol = Get-Volume -DriveLetter $letter -ErrorAction SilentlyContinue; "
+            "if ($null -eq $vol) { 'NO_VOL' } else { "
+            "  try { "
+            "    Get-Partition -DriveLetter $letter | "
+            "      Remove-PartitionAccessPath -AccessPath ($letter + ':\\') "
+            "      -ErrorAction Stop; 'REMOVED' "
+            "  } catch { 'ERR:' + $_.Exception.Message } }",
+            timeout=25.0,
+        )
+        if "REMOVED" in (out2 or ""):
+            return True, (
+                "Volumen "
+                + letter
+                + ": desmontado a la fuerza. Si Windows ya no lo muestra, "
+                "desconecta el USB. Si se vuelve a montar solo, el hardware "
+                "esta muy inestable."
+            )
+        detail = (out or err or out2 or err2 or "")[:300]
+        return False, (
+            "No se pudo expulsar/desmontar "
+            + letter
+            + ":. "
+            + detail
+            + " Cierra programas que usen la unidad, o apaga el PC antes de desconectar."
+        )
+
+    if "NO_DEVICE" in (out or ""):
+        return False, "Windows no encuentra la unidad " + letter + ": en «Este equipo»."
+    return False, "Expulsion incompleta: " + ((out or err or "")[:300])
+
+
+def diagnose_path_safe(path: str | Path) -> DiskReport:
+    """Diagnostico ligero: sin listar archivos (evita cuelgues de USB danados)."""
+    return diagnose_path(
+        path,
+        sample_limit=0,
+        max_seconds=8.0,
+        include_windows=True,
+        walk_files=False,
+    )
+
+
+
 def diagnose_path(
     path: str | Path,
     *,
     sample_limit: int = 40,
     max_seconds: float = 12.0,
     include_windows: bool = True,
+    walk_files: bool = True,
 ) -> DiskReport:
-    """Comprueba acceso, espacio, lectura y (en Windows) señales del sistema."""
+    """Comprueba acceso, espacio, lectura y (en Windows) señales del sistema.
+
+    walk_files=False: modo seguro (no lista ni lee archivos; ideal USB inestable).
+    """
     raw = Path(str(path).strip().strip('"'))
     if len(str(raw)) == 2 and str(raw)[1] == ":":
         raw = Path(str(raw) + "\\")
@@ -359,6 +448,20 @@ def diagnose_path(
         report.findings.append(
             DiskFinding("error", "No se pudo leer espacio", str(exc))
         )
+
+    if not walk_files or sample_limit <= 0:
+        report.findings.append(
+            DiskFinding(
+                "info",
+                "Modo seguro (sin recorrer archivos)",
+                "No se listaron ni leyeron archivos del volumen para evitar cuelgues. "
+                "Si el Explorador tambien falla con esta unidad, es muy probable daño "
+                "fisico, cable/puerto USB o sistema de archivos corrupto.",
+            )
+        )
+        if include_windows and platform.system() == "Windows":
+            report.findings.extend(windows_system_disk_signals(raw))
+        return report
 
     t0 = time.time()
     entries: list[Path] = []
